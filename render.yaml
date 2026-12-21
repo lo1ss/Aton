@@ -28,3 +28,5 @@ services:
         sync: false
       - key: APPLE_CLIENT_ID
         sync: false
+      - key: ADMIN_UN
+        sync: false
