@@ -6,7 +6,7 @@
 // любой клиент может читать и писать базу. Секреты (пароль, 2FA, push) клиентам не отдаются.
 const http=require("http"),fs=require("fs"),path=require("path"),crypto=require("crypto");
 let wp=null;try{wp=require("web-push")}catch(e){}
-const PORT=process.env.PORT||3000,DIR=process.env.DATA_DIR||path.join(__dirname,"data"),KEY=process.env.ANTHROPIC_API_KEY,MODEL=process.env.AI_MODEL||"claude-sonnet-5-5";
+const PORT=process.env.PORT||3000,DIR=process.env.DATA_DIR||path.join(__dirname,"data"),KEY=process.env.ANTHROPIC_API_KEY,MODEL=process.env.ANTHROPIC_MODEL||"claude-sonnet-5-5";
 const GID=process.env.GOOGLE_CLIENT_ID||"",AID=process.env.APPLE_CLIENT_ID||"";
 const GJWKS=process.env.GOOGLE_JWKS_URL||"https://www.googleapis.com/oauth2/v3/certs",AJWKS=process.env.APPLE_JWKS_URL||"https://appleid.apple.com/auth/keys";
 const IDX=path.join(__dirname,"index.html");
@@ -30,14 +30,14 @@ const locks={},clients={},BAD=["__proto__","constructor","prototype"];
 const P=p=>{const a=String(p).split("/");if(a.length!==2||!a[0]||!a[1]||a.some(x=>BAD.includes(x)))throw new Error("bad_path");return a};
 const match=(d,w)=>w.every(([f,op,v])=>{const x=d[f];return op==="=="?x===v:op==="!="?x!==v:op==="array-contains"?Array.isArray(x)&&x.includes(v):op==="in"?Array.isArray(v)&&v.includes(x):false});
 function query(q){
-  if(BAD.includes(q.col))return [];
+  if(BAD.includes(q.col)||(q.col.startsWith("c-sys_")&&!q.ok))return [];
   let r=Object.entries(DB[q.col]||{}).filter(([,d])=>match(d,q.w||[])).map(([id,d])=>({id,d}));
   if(q.o&&q.o[0]){const f=q.o[0],s=q.o[1]==="desc"?-1:1;r.sort((a,b)=>((a.d[f]>b.d[f])-(a.d[f]<b.d[f]))*s);if(q.l&&s===1)return r.slice(-q.l)}
   return q.l?r.slice(0,q.l):r;
 }
 function push(c,sid,s){
   if(!c.res)return;
-  let docs;if(s.path){const [col,id]=P(s.path);docs={d:clean(col,(DB[col]||{})[id]??null)}}else docs=query(s).map(x=>({id:x.id,d:clean(s.col,x.d)}));
+  let docs;if(s.path){const [col,id]=P(s.path);docs={d:col.startsWith("c-sys_")?null:clean(col,(DB[col]||{})[id]??null)}}else docs=query(s).map(x=>({id:x.id,d:clean(s.col,x.d)}));
   c.res.write("data: "+JSON.stringify({sid,docs})+"\n\n");
 }
 function touch(col,id){for(const c of Object.values(clients))for(const [sid,s] of Object.entries(c.subs))if(s.path?s.path===col+"/"+id:s.col===col)push(c,sid,s)}
@@ -57,13 +57,55 @@ function blob(req,res,id){
 }
 const rate={};
 const limit=(k,n)=>{const m=k+Math.floor(Date.now()/6e4);rate[m]=(rate[m]||0)+1;return rate[m]>n};
+// ИИ: по очереди пробуются настроенные провайдеры. Бесплатный вариант: GEMINI_API_KEY (ключ на aistudio.google.com/apikey).
+const GKEY=process.env.GEMINI_API_KEY,OBASE=(process.env.AI_BASE_URL||"").replace(/\/$/,""),OKEY=process.env.AI_API_KEY,OMODEL=process.env.AI_MODEL;
+const GMODELS=(process.env.GEMINI_MODEL?[process.env.GEMINI_MODEL]:[]).concat(["gemini-3.8-flash","gemini-3.5-flash","gemini-3.5-flash-lite","gemini-2.5-flash"]);
+const AI_ON=!!(KEY||GKEY||(OBASE&&OKEY&&OMODEL));
+const aiE=r=>new Error(r.status===429?"ai_busy":(r.status===401||r.status===403)?"ai_key":"ai_"+r.status);
+async function aiAnthropic(p){
+  const r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"content-type":"application/json","x-api-key":KEY,"anthropic-version":"2023-06-01"},body:JSON.stringify({model:MODEL,max_tokens:2000,messages:[{role:"user",content:p}]})});
+  if(!r.ok)throw aiE(r);const j=await r.json();return (j.content||[]).map(x=>x.text||"").join("");
+}
+let gCache={t:0,m:[]},lastAiErr="";
+async function gModels(){
+  if(Date.now()-gCache.t<36e5&&gCache.m.length)return gCache.m;
+  let list=[];
+  try{
+    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",{headers:{"x-goog-api-key":GKEY}});
+    if(r.ok){const j=await r.json();
+      list=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes("generateContent")&&/flash/.test(m.name)&&!/image|tts|live|audio|embed|thinking|robotics|computer|exp/.test(m.name)).map(m=>m.name.replace("models/",""));
+      const v=n=>{const x=(n.match(/gemini-(\d+(?:\.\d+)?)/)||[])[1];return parseFloat(x||0)};
+      list.sort((a,b)=>v(b)-v(a)||(/lite/.test(a)?1:0)-(/lite/.test(b)?1:0));
+    }else console.log("Gemini models list:",r.status,(await r.text()).slice(0,200));
+  }catch(e){console.log("Gemini models list:",e.message)}
+  gCache={t:Date.now(),m:list.slice(0,4)};
+  return gCache.m;
+}
+async function aiGemini(p){
+  const names=(process.env.GEMINI_MODEL?[process.env.GEMINI_MODEL]:[]).concat(await gModels(),["gemini-2.5-flash","gemini-2.0-flash"]).filter((x,i,a)=>a.indexOf(x)===i);
+  let last=null;
+  for(const m of names){
+    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+m+":generateContent",{method:"POST",headers:{"content-type":"application/json","x-goog-api-key":GKEY},body:JSON.stringify({contents:[{role:"user",parts:[{text:p}]}],generationConfig:{maxOutputTokens:4096}})});
+    if(!r.ok){const tx=(await r.text()).slice(0,300);console.log("Gemini",m,r.status,tx);lastAiErr="Gemini "+m+" "+r.status+": "+tx;
+      if((r.status===400||r.status===403)&&/API key|API_KEY/i.test(tx))throw new Error("ai_key");
+      last=aiE(r);continue}
+    const j=await r.json(),t=(((j.candidates||[])[0]||{}).content||{parts:[]}).parts.filter(x=>!x.thought).map(x=>x.text||"").join("");
+    if(t)return t;last=new Error("ai_empty");lastAiErr="Gemini "+m+": пустой ответ ("+(((j.candidates||[])[0]||{}).finishReason||(j.promptFeedback&&j.promptFeedback.blockReason)||"?")+")";
+  }
+  throw last||new Error("ai_empty");
+}
+async function aiOpenAI(p){
+  const r=await fetch(OBASE+"/chat/completions",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+OKEY},body:JSON.stringify({model:OMODEL,max_tokens:2000,messages:[{role:"user",content:p}]})});
+  if(!r.ok)throw aiE(r);const j=await r.json();return ((j.choices||[])[0]||{message:{}}).message.content||"";
+}
 async function ai(req,res){
-  if(!KEY)return J(res,{error:"no_api_key"},503);
-  if(limit("ai"+req.socket.remoteAddress,20))return J(res,{error:"rate_limited"},429);
-  const {prompt}=JSON.parse((await body(req,2e5)).toString());
-  const r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"content-type":"application/json","x-api-key":KEY,"anthropic-version":"2023-06-01"},body:JSON.stringify({model:MODEL,max_tokens:2000,messages:[{role:"user",content:String(prompt).slice(0,40000)}]})});
-  const j=await r.json();if(!r.ok)return J(res,{error:"ai_"+r.status},502);
-  J(res,{text:(j.content||[]).map(x=>x.text||"").join("")});
+  if(!AI_ON)return J(res,{error:"no_api_key"},503);
+  if(limit("ai"+ipOf(req),20))return J(res,{error:"rate_limited"},429);
+  const {prompt}=JSON.parse((await body(req,2e5)).toString()),p=String(prompt).slice(0,40000);let err=null;
+  for(const f of [KEY&&aiAnthropic,GKEY&&aiGemini,OBASE&&OKEY&&OMODEL&&aiOpenAI].filter(Boolean)){
+    try{const t=await f(p);if(t)return J(res,{text:t})}catch(e){err=e;console.log("AI:",e.message);if(!lastAiErr)lastAiErr=e.message}
+  }
+  J(res,{error:err?err.message:"ai_empty"},502);
 }
 // ---------- 2FA (TOTP, RFC 6238) ----------
 const B32="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -85,6 +127,48 @@ async function vjwt(tok,url,iss,aud){
   return pl;
 }
 const tickets={};
+// ---------- Официальный бот Aton, сеансы и коды входа ----------
+// Служебный чат пользователя хранится в коллекции "c-sys_<uid>". Писать в неё может только сервер,
+// читать могут только устройства с действующим токеном сеанса (пароль для чтения недостаточен).
+const sha=s=>crypto.createHash("sha256").update(s).digest("hex");
+SEC.sess=SEC.sess||{};const pend={},verified={};
+const ipOf=req=>String(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"").split(",")[0].trim();
+function devOf(req){const u=String(req.headers["user-agent"]||""),pl=/iPhone/.test(u)?"iPhone":/iPad/.test(u)?"iPad":/Android/.test(u)?"Android":/Windows/.test(u)?"Windows":/Mac OS X|Macintosh/.test(u)?"Mac":/Linux/.test(u)?"Linux":"Устройство",br=/Edg\//.test(u)?"Edge":/OPR\//.test(u)?"Opera":/Firefox\//.test(u)?"Firefox":/(Chrome|CriOS)\//.test(u)?"Chrome":/Safari\//.test(u)?"Safari":"браузер";return pl+" · "+br}
+const stamp=()=>new Date().toISOString().replace("T"," ").slice(0,16)+" UTC";
+const sess=uid=>SEC.sess[uid]||(SEC.sess[uid]=[]);
+const tokOk=(uid,toks)=>{const hs=(Array.isArray(toks)?toks:[toks]).filter(x=>typeof x==="string"&&x).map(sha);return sess(uid).find(s=>hs.includes(s.h))};
+function sysMsg(uid,text){
+  const col="c-sys_"+uid,id="m"+Date.now().toString(36)+crypto.randomBytes(2).toString("hex"),c=DB[col]=DB[col]||{};
+  c[id]={uid:"aton",name:"Aton",text,ts:Date.now()};const ks=Object.keys(c);if(ks.length>100)delete c[ks[0]];
+  save();touch(col,id);sendPush(uid,{title:"Aton",body:text.split("\n")[0].slice(0,140),tag:"sys",c:"sys_"+uid});
+}
+function dropSubs(uid){for(const c of Object.values(clients))for(const [sid,s] of Object.entries(c.subs))if(s.col==="c-sys_"+uid){s.ok=!!tokOk(uid,s.tok);push(c,sid,s)}}
+// true = ответ уже отправлен (нужен код из чата Aton на другом устройстве)
+function gate(uid,b,req,res){
+  const known=tokOk(uid,b.toks||b.tok);
+  if(!sess(uid).length||known)return false;
+  const kk=sha(ipOf(req)+"|"+req.headers["user-agent"]),v=verified[uid];
+  if(v&&v.exp>Date.now()&&v.k===kk)return false;
+  if(limit("lc"+uid,8)){J(res,{error:"rate_limited"},429);return true}
+  const p=pend[uid],lc=String(b.lcode||"").replace(/\D/g,"");
+  if(lc){
+    if(!p||p.exp<Date.now()||p.tries>=5){delete pend[uid];J(res,{ok:false,badcode:true});return true}
+    p.tries++;if(lc!==p.code){J(res,{ok:false,badcode:true});return true}
+    delete pend[uid];verified[uid]={exp:Date.now()+3e5,k:kk};return false;
+  }
+  const code=String(crypto.randomInt(1e5)).padStart(5,"0");pend[uid]={code,exp:Date.now()+3e5,tries:0};
+  sysMsg(uid,"Код для входа в Aton: "+code+"\n\nНикому не сообщайте этот код, даже сотрудникам Aton! Он нужен, чтобы войти в ваш аккаунт.\n\nЗапрос входа: "+devOf(req)+", IP "+ipOf(req)+".\nЕсли это не вы, просто проигнорируйте сообщение.");
+  J(res,{ok:false,needcode:true});return true;
+}
+// создаёт сеанс для нового устройства и предупреждает остальные; возвращает токен (или null, если устройство уже известно)
+function finish(uid,b,req){
+  if(tokOk(uid,b.toks||b.tok))return null;
+  const had=sess(uid).length>0,tok=crypto.randomBytes(24).toString("hex"),l=sess(uid);
+  l.push({h:sha(tok),dev:devOf(req),ip:ipOf(req),ts:Date.now(),last:Date.now()});if(l.length>10)l.shift();saveSec();delete verified[uid];
+  if(had)sysMsg(uid,"⚠️ Новый вход в аккаунт\n\nУстройство: "+devOf(req)+"\nIP: "+ipOf(req)+"\nВремя: "+stamp()+"\n\nЕсли это были не вы, откройте Настройки → Устройства, завершите чужие сеансы и смените пароль.");
+  else if(!DB["c-sys_"+uid]||!Object.keys(DB["c-sys_"+uid]).length)sysMsg(uid,"Добро пожаловать в Aton! 🪐\n\nЗдесь вы будете получать коды для входа и уведомления о безопасности аккаунта.");
+  return tok;
+}
 const COLS=["#5e5ce6","#ff2d9a","#30b45a","#ff9f0a","#ff6a3d","#32ade6"];
 // ---------- Push ----------
 function sendPush(uid,pl){
@@ -108,13 +192,14 @@ const MANIFEST=JSON.stringify({name:"Aton",short_name:"Aton",start_url:"/",scope
 http.createServer(async(req,res)=>{
   try{
     const u=new URL(req.url,"http://x"),p=u.pathname;
+    if(req.method==="GET"&&p==="/api/ai-status")return J(res,{on:AI_ON,anthropic:!!KEY,gemini:!!GKEY,openai:!!(OBASE&&OKEY&&OMODEL),models:gCache.m,last:lastAiErr});
     if(req.method==="GET"&&(p==="/"||p==="/index.html")){res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-cache"});return fs.createReadStream(IDX).pipe(res)}
     if(req.method==="GET"&&p==="/sw.js"){res.writeHead(200,{"content-type":"application/javascript","cache-control":"no-cache","service-worker-allowed":"/"});return res.end(SW)}
     if(req.method==="GET"&&p==="/manifest.webmanifest"){res.writeHead(200,{"content-type":"application/manifest+json","cache-control":"no-cache"});return res.end(MANIFEST)}
     if(req.method==="GET"&&p==="/icon.png"){if(!ICON){res.writeHead(404);return res.end()}res.writeHead(200,{"content-type":"image/png","cache-control":"public,max-age=86400"});return res.end(ICON)}
     if(req.method==="GET"&&p==="/.well-known/apple-developer-domain-association.txt"){try{const t=fs.readFileSync(path.join(__dirname,"apple-developer-domain-association.txt"));res.writeHead(200,{"content-type":"text/plain"});return res.end(t)}catch(e){res.writeHead(404);return res.end()}}
     if(req.method==="GET"&&p==="/api/version")return J(res,{v:ver()});
-    if(req.method==="GET"&&p==="/api/config")return J(res,{google:GID||null,apple:AID||null,vapid:VAPID?VAPID.publicKey:null});
+    if(req.method==="GET"&&p==="/api/config")return J(res,{ai:AI_ON,google:GID||null,apple:AID||null,vapid:VAPID?VAPID.publicKey:null});
     if(req.method==="GET"&&p.startsWith("/_blob/")){const id=p.slice(7);if(!/^[0-9a-f]{32}$/.test(id)){res.writeHead(404);return res.end()}return blob(req,res,id)}
     if(req.method==="GET"&&p==="/api/stream"){
       const cid=u.searchParams.get("cid")||"";if(!cid)return J(res,{error:"cid"},400);
@@ -133,11 +218,11 @@ http.createServer(async(req,res)=>{
     }
     if(p==="/api/ai")return await ai(req,res);
     const b=JSON.parse((await body(req,2e6)).toString()||"{}");
-    if(p==="/api/sub"){const c=clients[b.cid]||(clients[b.cid]={subs:{}});const s=b.path?{path:b.path}:{col:String(b.col),w:Array.isArray(b.w)?b.w:[],o:b.o,l:+b.l||0};if(s.path)P(s.path);c.subs[b.sid]=s;push(c,b.sid,s);return J(res,{ok:1})}
+    if(p==="/api/sub"){const c=clients[b.cid]||(clients[b.cid]={subs:{}});const s=b.path?{path:b.path}:{col:String(b.col),w:Array.isArray(b.w)?b.w:[],o:b.o,l:+b.l||0};if(s.path)P(s.path);if(s.col&&s.col.startsWith("c-sys_")){s.tok=String(b.tok||"");s.ok=!!tokOk(s.col.slice(6),s.tok)}c.subs[b.sid]=s;push(c,b.sid,s);return J(res,{ok:1})}
     if(p==="/api/unsub"){if(clients[b.cid])delete clients[b.cid].subs[b.sid];return J(res,{ok:1})}
     // --- вход через Google / Apple ---
     if(p==="/api/oauth"){
-      if(limit("oa"+req.socket.remoteAddress,20))return J(res,{error:"rate_limited"},429);
+      if(limit("oa"+ipOf(req),20))return J(res,{error:"rate_limited"},429);
       const prov=b.provider,tok=String(b.token||"");let pl;
       try{
         if(prov==="google"){if(!GID)throw 0;pl=await vjwt(tok,GJWKS,["https://accounts.google.com","accounts.google.com"],GID);if(pl.email_verified!==true&&pl.email_verified!=="true")throw 0}
@@ -146,9 +231,10 @@ http.createServer(async(req,res)=>{
       }catch(e){return J(res,{error:"bad_token"},401)}
       const uid="o"+crypto.createHash("sha256").update(prov+":"+pl.sub).digest("hex").slice(0,29),us=(DB.users||{})[uid];
       if(us){
+        if(gate(uid,b,req,res))return;
         const t=SEC.tfa[uid];
         if(t&&t.on){if(!b.code)return J(res,{need2fa:true});if(!totpOk(t,b.code,true))return J(res,{bad2fa:true})}
-        return J(res,{ok:true,id:uid,user:clean("users",us),pwh:us.pw});
+        return J(res,{ok:true,id:uid,user:clean("users",us),pwh:us.pw,tok:finish(uid,b,req)});
       }
       const tk=crypto.randomBytes(16).toString("hex");tickets[tk]={uid,prov,exp:Date.now()+6e5};
       return J(res,{ticket:tk,name:String(b.name||pl.name||"").slice(0,24)});
@@ -161,7 +247,7 @@ http.createServer(async(req,res)=>{
       if((DB.users||{})[t.uid])return J(res,{error:"exists"},409);
       const pw=crypto.randomBytes(32).toString("hex"),doc={name:nm,un,color:COLS[crypto.randomInt(COLS.length)],bd:String(b.bd||"").slice(0,10),pw,ts:Date.now(),prov:t.prov};
       (DB.usernames=DB.usernames||{})[un]={uid:t.uid};(DB.users=DB.users||{})[t.uid]=doc;delete tickets[b.ticket];save();touch("users",t.uid);touch("usernames",un);
-      return J(res,{ok:true,id:t.uid,user:clean("users",doc),pwh:pw});
+      return J(res,{ok:true,id:t.uid,user:clean("users",doc),pwh:pw,tok:finish(t.uid,{},req)});
     }
     // --- push-подписка ---
     if(p==="/api/pushsub"){
@@ -171,14 +257,33 @@ http.createServer(async(req,res)=>{
       if(b.on!==false)l.push({s:b.sub,prv:b.prv!==false});
       SEC.push[b.uid]=l.slice(-5);saveSec();return J(res,{ok:1,push:!!wp});
     }
+    if(p==="/api/session"){
+      const uid=String(b.uid||""),us=(DB.users||{})[uid];if(!us)return J(res,{ok:false});
+      if(b.op==="claim"){
+        if(limit("cl"+uid,10))return J(res,{error:"rate_limited"},429);
+        if(typeof b.pw!=="string"||us.pw!==b.pw)return J(res,{ok:false});
+        if(sess(uid).length)return J(res,{ok:false,error:"has_sessions"});
+        return J(res,{ok:true,tok:finish(uid,{},req)});
+      }
+      const cur=tokOk(uid,b.tok);if(!cur)return J(res,{ok:false});cur.last=Date.now();
+      if(b.op==="check")return J(res,{ok:true});
+      if(b.op==="list")return J(res,{ok:true,list:sess(uid).map(s=>({id:s.h.slice(0,12),dev:s.dev,ip:s.ip,ts:s.ts,last:s.last,cur:s===cur}))});
+      if(b.op==="kill"||b.op==="killothers"||b.op==="logout"){
+        const keep=b.op==="logout"?s=>s!==cur:b.op==="killothers"?s=>s===cur:s=>s.h.slice(0,12)!==String(b.id);
+        SEC.sess[uid]=sess(uid).filter(keep);saveSec();dropSubs(uid);return J(res,{ok:true});
+      }
+      return J(res,{ok:false});
+    }
     const [col,id]=P(b.path);
+    if(col.startsWith("c-sys_"))return J(res,{error:"forbidden"},403);
     if(p==="/api/pwcheck"){
-      if(limit("pw"+req.socket.remoteAddress,10)||limit("pu"+id,15))return J(res,{error:"rate_limited"},429);
+      if(limit("pw"+ipOf(req),10)||limit("pu"+id,15))return J(res,{error:"rate_limited"},429);
       const us=(DB.users||{})[id];
       if(!(col==="users"&&!!us&&typeof b.pw==="string"&&us.pw===b.pw))return J(res,{ok:false});
+      if(gate(id,b,req,res))return;
       const t=SEC.tfa[id];
       if(t&&t.on){if(!b.code)return J(res,{ok:false,need2fa:true});if(!totpOk(t,b.code,true))return J(res,{ok:false,bad2fa:true})}
-      return J(res,{ok:true});
+      return J(res,{ok:true,tok:finish(id,b,req)});
     }
     if(p==="/api/totp"){
       if(limit("tp"+id,20))return J(res,{error:"rate_limited"},429);
