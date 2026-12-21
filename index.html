@@ -993,7 +993,6 @@ function newGroup(k){
   c.appendChild(el("h2","",k==="c"?"Новый канал":"Новая группа"));
   var n=field(c,"Название"),mm=field(c,"Участники: телефоны или @юзернеймы через запятую");n.maxLength=40;
   var er=el("div","er");c.appendChild(er);var busy=false;
-  function show(){[ia,iu,ib,ib.previousSibling].forEach(function(x){x.style.display=mode==="up"?"":"none"});er.textContent="";if(go)go.textContent=mode==="up"?"Зарегистрироваться":"Войти"}
   btn(c,"Создать","",function(){
    var name=n.value.trim();if(busy)return;if(!name){er.textContent="Введите название";return}
    busy=true;er.textContent="Создаём…";
@@ -1423,6 +1422,7 @@ function showReg(){
   ia.maxLength=24;iu.maxLength=20;c.appendChild(el("div","lbl","Дата рождения (при регистрации)"));var ib=field(c,"","date");
   var er=el("div","er");c.appendChild(er);var busy=false;
   function fail(t){busy=false;er.textContent=t}
+  function show(){[ia,iu,ib,ib.previousSibling].forEach(function(x){x.style.display=mode==="up"?"":"none"});er.textContent="";if(go)go.textContent=mode==="up"?"Зарегистрироваться":"Войти"}
   go=btn(c,"Войти","",function(){
    if(busy)return;window.__reg=mode==="up";
    var ph=normPh(ip.value),pass=pw.value;
