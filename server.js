@@ -178,8 +178,12 @@ function sendPush(uid,pl){
     wp.sendNotification(x.s,data,{TTL:3600,urgency:"high"}).catch(e=>{if(e&&(e.statusCode===404||e.statusCode===410)){SEC.push[uid]=(SEC.push[uid]||[]).filter(y=>y!==x);saveSec()}});
   }
 }
-const SW=`self.addEventListener("install",()=>self.skipWaiting());
-self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
+const SW=`const CN="aton-shell-v1";
+self.addEventListener("install",e=>{self.skipWaiting();e.waitUntil(caches.open(CN).then(c=>c.addAll(["/","/icons/icon-192.png","/icons/icon-512.png"])).catch(()=>{}))});
+self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CN).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
+self.addEventListener("fetch",e=>{const r=e.request;if(r.method!=="GET")return;const u=new URL(r.url);if(u.origin!==location.origin||u.pathname.startsWith("/api/"))return;
+ if(r.mode==="navigate")e.respondWith(fetch(r).then(x=>{if(x.ok){const y=x.clone();caches.open(CN).then(c=>c.put("/",y))}return x}).catch(()=>caches.match("/").then(x=>x||new Response("Нет сети. Откройте Aton, когда появится интернет.",{status:503,headers:{"content-type":"text/plain; charset=utf-8"}}))));
+ else if(u.pathname.startsWith("/icons/"))e.respondWith(caches.match(r).then(x=>x||fetch(r)))});
 self.addEventListener("push",e=>{let d={};try{d=e.data.json()}catch(x){d={title:"Aton",body:"Новое сообщение"}}
  e.waitUntil(self.clients.matchAll({type:"window",includeUncontrolled:true}).then(l=>{const vis=l.some(c=>c.visibilityState==="visible");
   return self.registration.showNotification(d.title||"Aton",{body:d.body||"",tag:d.tag||"aton",renotify:true,icon:"/icon.png",badge:"/icon.png",data:{c:d.c},silent:vis}).then(()=>vis?new Promise(r=>setTimeout(r,1200)).then(()=>self.registration.getNotifications({tag:d.tag||"aton"})).then(n=>n.forEach(x=>x.close())):0)}))});
@@ -188,7 +192,8 @@ self.addEventListener("notificationclick",e=>{e.notification.close();const c=e.n
 let VER={m:0,v:""};
 function ver(){try{const m=fs.statSync(IDX).mtimeMs;if(m!==VER.m)VER={m,v:crypto.createHash("sha1").update(fs.readFileSync(IDX)).digest("hex").slice(0,12)}}catch(e){}return VER.v}
 let ICON=null;try{const m=/rel="apple-touch-icon" href="data:image\/png;base64,([^"]+)"/.exec(fs.readFileSync(IDX,"utf8"));if(m)ICON=Buffer.from(m[1],"base64")}catch(e){}
-const MANIFEST=JSON.stringify({name:"Aton",short_name:"Aton",start_url:"/",scope:"/",display:"standalone",background_color:"#0b0c12",theme_color:"#0b0c12",icons:[{src:"/icon.png",sizes:"180x180",type:"image/png",purpose:"any"}]});
+const MANIFEST=JSON.stringify({id:"/",name:"Aton",short_name:"Aton",description:"Мессенджер Aton: чаты, звонки, истории и ИИ-помощник",lang:"ru",dir:"ltr",start_url:"/",scope:"/",display:"standalone",orientation:"portrait",background_color:"#0b0c12",theme_color:"#0b0c12",categories:["social","communication"],icons:[{src:"/icons/icon-192.png",sizes:"192x192",type:"image/png",purpose:"any"},{src:"/icons/icon-512.png",sizes:"512x512",type:"image/png",purpose:"any"},{src:"/icons/maskable-512.png",sizes:"512x512",type:"image/png",purpose:"maskable"},{src:"/icon.png",sizes:"180x180",type:"image/png",purpose:"any"}]});
+const IC={};["icon-192","icon-512","maskable-512"].forEach(n=>{try{IC[n]=fs.readFileSync(path.join(__dirname,"icons",n+".png"))}catch(e){}});
 http.createServer(async(req,res)=>{
   try{
     const u=new URL(req.url,"http://x"),p=u.pathname;
@@ -196,6 +201,8 @@ http.createServer(async(req,res)=>{
     if(req.method==="GET"&&(p==="/"||p==="/index.html")){res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-cache"});return fs.createReadStream(IDX).pipe(res)}
     if(req.method==="GET"&&p==="/sw.js"){res.writeHead(200,{"content-type":"application/javascript","cache-control":"no-cache","service-worker-allowed":"/"});return res.end(SW)}
     if(req.method==="GET"&&p==="/manifest.webmanifest"){res.writeHead(200,{"content-type":"application/manifest+json","cache-control":"no-cache"});return res.end(MANIFEST)}
+    {const im=/^\/icons\/([\w-]+)\.png$/.exec(p);if(req.method==="GET"&&im){const b=IC[im[1]];if(!b){res.writeHead(404);return res.end()}res.writeHead(200,{"content-type":"image/png","cache-control":"public,max-age=86400"});return res.end(b)}}
+    if(req.method==="GET"&&p==="/.well-known/assetlinks.json"){const pk=process.env.ANDROID_PACKAGE,fp=(process.env.ANDROID_SHA256||"").split(",").map(x=>x.trim()).filter(Boolean);if(!pk||!fp.length){res.writeHead(404);return res.end()}res.writeHead(200,{"content-type":"application/json","cache-control":"no-cache"});return res.end(JSON.stringify([{relation:["delegate_permission/common.handle_all_urls"],target:{namespace:"android_app",package_name:pk,sha256_cert_fingerprints:fp}}]))}
     if(req.method==="GET"&&p==="/icon.png"){if(!ICON){res.writeHead(404);return res.end()}res.writeHead(200,{"content-type":"image/png","cache-control":"public,max-age=86400"});return res.end(ICON)}
     if(req.method==="GET"&&p==="/.well-known/apple-developer-domain-association.txt"){try{const t=fs.readFileSync(path.join(__dirname,"apple-developer-domain-association.txt"));res.writeHead(200,{"content-type":"text/plain"});return res.end(t)}catch(e){res.writeHead(404);return res.end()}}
     if(req.method==="GET"&&p==="/api/version")return J(res,{v:ver()});
